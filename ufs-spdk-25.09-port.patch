@@ -1,0 +1,397 @@
+From 278dc23b98384be68eb7a2ce3b50e5e4b13d45d9 Mon Sep 17 00:00:00 2001
+From: stavros <noreply@anthropic.com>
+Date: Tue, 17 Nov 2026 12:40:39 +0200
+Subject: [PATCH] Port uFS to upstream SPDK 25.09 and a modern toolchain
+ (Ubuntu 24.04, gcc 13)
+
+- Build against external SPDK 25.09 (SPDK_DIR) via its pkg-config files
+  instead of the bundled SPDK 18.04; DT_RPATH so DPDK/isa-l libs resolve
+- Set spdk_env_opts.opts_size before spdk_env_opts_init (server + client)
+- Iterate active namespaces instead of 1..spdk_nvme_ctrlr_get_num_ns()
+- Drop folly: FsPermission uses tbb::concurrent_hash_map (accessor API)
+  instead of folly::ConcurrentHashMap; remove glog init that came with it
+- nlohmann/json from the system package (jingliu9/json fork no longer exists)
+- Build abseil with EXCLUDE_FROM_ALL (unused 2020 absl targets fail on gcc 13)
+- Tests link SPDK the same way
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MfD3E8CvYJGcGVxRvVy2cX
+---
+ cfs/CMakeLists.txt              | 46 +++++++++++++++++----------------
+ cfs/include/FsProc_Fs.h         |  1 -
+ cfs/include/FsProc_Permission.h | 35 +++++++++++++++----------
+ cfs/src/BlkDevSpdk.cc           |  7 ++++-
+ cfs/src/FsLib.cc                |  2 ++
+ cfs/src/FsProc_FsMain.cc        |  2 +-
+ cfs/src/FsProc_Permission.cc    | 14 ++++++----
+ cfs/test/fsproc/CMakeLists.txt  | 20 +++++++-------
+ 8 files changed, 73 insertions(+), 54 deletions(-)
+
+diff --git a/cfs/CMakeLists.txt b/cfs/CMakeLists.txt
+index d4a85b8..825d84d 100644
+--- a/cfs/CMakeLists.txt
++++ b/cfs/CMakeLists.txt
+@@ -49,29 +49,33 @@ set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -Wall -g -ggdb")
+ # Do not set build type here set(CMAKE_BUILD_TYPE RELEASE)
+ 
+ 
+-# folly dependencies
+-find_package(gflags REQUIRED)
+-set(GFLAGS_INCLUDE_DIR /usr/lib/x86_64-linux-gnu)
+-include_directories(${gflags_INCLUDE_DIR})
+-
+-find_package(folly REQUIRED)
+-set_and_check(FOLLY_INCLUDE_DIR /usr/local/include/folly)
+-set_and_check(FOLLY_CMAKE_DIR /usr/local/lib/cmake/folly)
+-if(NOT TARGET Folly::folly)
+-  include("${FOLLY_CMAKE_DIR}/folly-targets.cmake")
++# folly removed (was only used for ConcurrentHashMap; now tbb::concurrent_hash_map)
++
++# External SPDK (ported from the bundled SPDK 18.04 to SPDK 25.09)
++set(SPDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../spdk-25.09" CACHE PATH "SPDK source tree, built with --with-shared")
++if(NOT EXISTS "${SPDK_DIR}/build/lib/pkgconfig/spdk_nvme.pc")
++  message(FATAL_ERROR "SPDK not found/built at SPDK_DIR=${SPDK_DIR}")
+ endif()
+-set(FOLLY_LIBRARIES Folly::folly)
++# Link via SPDK's pkg-config files (libspdk.so no longer pulls in env/DPDK/isa-l/openssl).
++find_package(PkgConfig REQUIRED)
++set(ENV{PKG_CONFIG_PATH} "${SPDK_DIR}/build/lib/pkgconfig:${SPDK_DIR}/dpdk/build/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
++pkg_check_modules(SPDK REQUIRED spdk_nvme spdk_env_dpdk spdk_syslibs)
++set(SPDK_LINK_LIBS -Wl,--no-as-needed ${SPDK_STATIC_LDFLAGS} -Wl,--as-needed
++    # DT_RPATH (not RUNPATH) so the DPDK/isa-l libs SPDK pulls in are found transitively
++    -Wl,--disable-new-dtags -Wl,-rpath,${SPDK_DIR}/build/lib:${SPDK_DIR}/dpdk/build/lib:${SPDK_DIR}/isa-l/.libs:${SPDK_DIR}/isa-l-crypto/.libs)
+ 
+-add_subdirectory(lib/abseil-cpp)
++# EXCLUDE_FROM_ALL: only build the absl libs uFS links (some unused 2020 absl
++# targets, e.g. str_format/failure_signal_handler, no longer compile with gcc 13)
++add_subdirectory(lib/abseil-cpp EXCLUDE_FROM_ALL)
+ 
+ include_directories(include)
+ # include_directories(include/radixtree)
+-include_directories(lib/spdk/include)
++include_directories(${SPDK_DIR}/include)
+ include_directories(lib/cppconcurrentqueue)
+ include_directories(lib/spdlog)
+ include_directories(lib/abseil-cpp)
+ include_directories(lib/cxxopts/include)
+-include_directories(lib/json/single_include/)
++# nlohmann/json: system package (nlohmann-json3-dev); the jingliu9/json fork is gone
+ 
+ find_package(PkgConfig REQUIRED)
+ 
+@@ -124,7 +128,7 @@ add_definitions(-DEV_SIZE=${CFS_DISK_SIZE})
+ 
+ option(CFS_BUILD_POSIX "Build posix file variant of the executable" OFF)
+ 
+-link_directories("lib/spdk")
++link_directories("${SPDK_DIR}/build/lib" "${SPDK_DIR}/dpdk/build/lib")
+ 
+ # ##############################################################################
+ # FsProc's main bin
+@@ -228,8 +232,7 @@ if(CFS_BUILD_POSIX)
+   add_executable(${MAIN_BIN_NAME} ${FS_MAIN_COMMON_SOURCES})
+ 
+   target_link_libraries(
+-    ${MAIN_BIN_NAME} PRIVATE ${ABSL_LIBS} libspdk.so -lstdc++fs pthread rt
+-                             ${FOLLY_LIBRARIES})
++    ${MAIN_BIN_NAME} PRIVATE ${ABSL_LIBS} ${SPDK_LINK_LIBS} -lstdc++fs pthread rt)
+   # absl::container absl::hash absl::hashtablez_sampler Threads::Threads)
+   if(BUNDLED_CONFIG4CPP)
+     target_link_libraries(${MAIN_BIN_NAME} PRIVATE ${CONFIG4CPP_LIBRARIES})
+@@ -314,12 +317,11 @@ find_package(Threads)
+ target_link_libraries(
+   ${MAIN_BIN_NAME}
+   PRIVATE ${ABSL_LIBS}
+-          libspdk.so
++          ${SPDK_LINK_LIBS}
+           -lstdc++fs
+           pthread
+           rt
+-          ${FOLLY_LIBRARIES}
+-          gflags)
++          )
+ if(BUNDLED_CONFIG4CPP)
+   target_link_libraries(${MAIN_BIN_NAME} PRIVATE ${CONFIG4CPP_LIBRARIES})
+ else()
+@@ -369,7 +371,7 @@ set(CFS_LIB_SRC
+ add_library(cfs SHARED ${CFS_LIB_SRC} ${CFS_PUB_HDR})
+ set_target_properties(cfs PROPERTIES PUBLIC_HEADER "${CFS_PUB_HDR}")
+ # link_directories("lib/spdk/build/lib") target_link_libraries(cfs PRIVATE
+-# libspdk.so) target_compile_definitions(cfs PRIVATE MIMIC_APP_ZC)
++# ${SPDK_LINK_LIBS}) target_compile_definitions(cfs PRIVATE MIMIC_APP_ZC)
+ # target_compile_definitions(cfs PRIVATE _CFS_LIB_PRINT_REQ_)
+ target_compile_definitions(cfs PRIVATE NO_INCLUDE_JSON)
+ 
+@@ -390,7 +392,7 @@ add_library(cfspg SHARED ${CFS_LIB_SRC} ${CFS_PUB_HDR})
+ 
+ set_target_properties(cfspg PROPERTIES PUBLIC_HEADER "${CFS_PUB_HDR}")
+ # link_directories("lib/spdk/build/lib")
+-target_link_libraries(cfspg PRIVATE libspdk.so)
++target_link_libraries(cfspg PRIVATE ${SPDK_LINK_LIBS})
+ # target_link_directories(cfspg PRIVATE libspdk_env_dpdk.a)
+ # target_compile_definitions(cfs PRIVATE MIMIC_APP_ZC)
+ # target_compile_definitions(cfspg PRIVATE _CFS_LIB_PRINT_REQ_)
+diff --git a/cfs/include/FsProc_Fs.h b/cfs/include/FsProc_Fs.h
+index b988c3a..84464c2 100644
+--- a/cfs/include/FsProc_Fs.h
++++ b/cfs/include/FsProc_Fs.h
+@@ -1,7 +1,6 @@
+ #ifndef CFS_FS_H
+ #define CFS_FS_H
+ 
+-#include <folly/concurrency/ConcurrentHashMap.h>
+ 
+ #include <array>
+ #include <map>
+diff --git a/cfs/include/FsProc_Permission.h b/cfs/include/FsProc_Permission.h
+index d9d960b..7a9343b 100644
+--- a/cfs/include/FsProc_Permission.h
++++ b/cfs/include/FsProc_Permission.h
+@@ -1,7 +1,9 @@
+ #ifndef CFS_INCLUDE_FSPERMISSION_H_
+ #define CFS_INCLUDE_FSPERMISSION_H_
+ 
+-#include <folly/concurrency/ConcurrentHashMap.h>
++#include <tbb/concurrent_hash_map.h>
++#include <string>
++#include <vector>
+ #include <x86intrin.h>
+ 
+ #include <mutex>
+@@ -25,7 +27,10 @@ class FsPermission {
+   // It is a certificate required for set/delete on non-root directory
+   class LevelMap {
+    public:
+-    folly::ConcurrentHashMap<std::string, FsPermission::MapEntry> map;
++    // was folly::ConcurrentHashMap. Single writer (primary), many readers:
++    // concurrent_hash_map allows concurrent find/insert/erase via accessors.
++    typedef tbb::concurrent_hash_map<std::string, FsPermission::MapEntry> Map;
++    Map map;
+   };
+ 
+   ~FsPermission();
+@@ -40,17 +45,17 @@ class FsPermission {
+     LevelMap* target = rootMap;
+     if (path.size() == 1) *parentMap = rootMap;
+     for (size_t i = 0; i < path.size(); ++i) {
+-      auto it = target->map.find(path[i]);
+-      if (it == target->map.end()) {
++      LevelMap::Map::const_accessor acc;
++      if (!target->map.find(acc, path[i])) {
+         return NOTFOUND;
+       } else {
+         // TODO: add real permission check
+-        target = it->second.first;
++        target = acc->second.first;
+         if (i == path.size() - 2) {
+           *parentMap = target;
+-          *parentInode = it->second.second.second;
++          *parentInode = acc->second.second.second;
+         } else if (i == path.size() - 1) {
+-          *inode = it->second.second.second;
++          *inode = acc->second.second.second;
+         }
+       }
+     }
+@@ -69,9 +74,11 @@ class FsPermission {
+   bool setPermission(LevelMap* dir, const std::string& path, MapEntry entry,
+                      LevelMap** dirMap) {
+     LevelMap* target = dir == nullptr ? rootMap : dir;
+-    auto it = target->map.insert(path, entry);
+-    *dirMap = it.first->second.first;
+-    return it.second;
++    LevelMap::Map::accessor acc;
++    bool inserted = target->map.insert(acc, path);
++    if (inserted) acc->second = entry;
++    *dirMap = acc->second.first;
++    return inserted;
+   }
+ 
+   // Delete the path entry from the target dir map
+@@ -80,10 +87,10 @@ class FsPermission {
+   // setPermission or registerGC
+   bool deleteEntry(LevelMap* dir, const std::string& path, MapEntry* entry) {
+     LevelMap* target = dir == nullptr ? rootMap : dir;
+-    auto it = target->map.find(path);
+-    if (it != target->map.end()) {
+-      *entry = it->second;
+-      target->map.erase(it);
++    LevelMap::Map::accessor acc;
++    if (target->map.find(acc, path)) {
++      *entry = acc->second;
++      target->map.erase(acc);
+       return true;
+     }
+     return false;
+diff --git a/cfs/src/BlkDevSpdk.cc b/cfs/src/BlkDevSpdk.cc
+index c55a773..1c3a69d 100644
+--- a/cfs/src/BlkDevSpdk.cc
++++ b/cfs/src/BlkDevSpdk.cc
+@@ -107,9 +107,12 @@ static void attach_cb(void *cb_ctx, const struct spdk_nvme_transport_id *trid,
+   printf("SPDK controller memaddr:%p\n", ctrlr);
+   probeIoContext->devPtr->addController(entry);
+ 
++  // SPDK 25.09: namespace IDs may be sparse; iterate active namespaces
++  // instead of 1..spdk_nvme_ctrlr_get_num_ns() (documented as unreliable).
+   num_ns = spdk_nvme_ctrlr_get_num_ns(ctrlr);
+   printf("Using controller %s with %d namespaces.\n", entry->name, num_ns);
+-  for (nsid = 1; nsid <= num_ns; nsid++) {
++  for (nsid = spdk_nvme_ctrlr_get_first_active_ns(ctrlr); nsid != 0;
++       nsid = spdk_nvme_ctrlr_get_next_active_ns(ctrlr, nsid)) {
+     ns = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);
+     if (ns == NULL) {
+       printf("WARNING: spdk_nvme_ctrlr_get_ns returns null\n");
+@@ -167,6 +170,8 @@ int BlkDevSpdk::devInit() {
+     }
+     initialized = true;
+   }
++  // SPDK >= 24.x: opts_size must be set before spdk_env_opts_init
++  opts.opts_size = sizeof(opts);
+   spdk_env_opts_init(&opts);
+   probeIoContext.devPtr = this;
+   if (!configFileName.empty()) {
+diff --git a/cfs/src/FsLib.cc b/cfs/src/FsLib.cc
+index f697cbc..9f96174 100644
+--- a/cfs/src/FsLib.cc
++++ b/cfs/src/FsLib.cc
+@@ -3612,6 +3612,8 @@ retry:
+ #ifdef FS_LIB_SPPG
+ void init_global_spdk_env() {
+   gSpdkEnvPtr.reset(new SpdkEnvWrapper());
++  // SPDK >= 24.x: opts_size must be set before spdk_env_opts_init
++  gSpdkEnvPtr->opts.opts_size = sizeof(gSpdkEnvPtr->opts);
+   spdk_env_opts_init(&gSpdkEnvPtr->opts);
+   gSpdkEnvPtr->opts.name = "spdkclient";
+   gSpdkEnvPtr->opts.shm_id = SPDK_HUGEPAGE_GLOBAL_SHMID;
+diff --git a/cfs/src/FsProc_FsMain.cc b/cfs/src/FsProc_FsMain.cc
+index 4f8bbff..1caf591 100644
+--- a/cfs/src/FsProc_FsMain.cc
++++ b/cfs/src/FsProc_FsMain.cc
+@@ -154,7 +154,7 @@ static char gHostName[gHostNameLen];
+ int main(int argc, char **argv) {
+   check_root();
+ 
+-  google::InitGoogleLogging(argv[0]);
++  // google::InitGoogleLogging(argv[0]);  // glog came in via folly, which was removed; nothing else uses glog
+ 
+   // print hostname
+   gethostname(gHostName, gHostNameLen);
+diff --git a/cfs/src/FsProc_Permission.cc b/cfs/src/FsProc_Permission.cc
+index 12e7f4f..3d77830 100644
+--- a/cfs/src/FsProc_Permission.cc
++++ b/cfs/src/FsProc_Permission.cc
+@@ -25,9 +25,13 @@ bool FsPermission::setPermission(LevelMap* dir, const std::string& path,
+                                  LevelMap** dirMap) {
+   LevelMap* target = dir == nullptr ? rootMap : dir;
+   LevelMap* map = inode->inodeData->type == T_FILE ? nullptr : new LevelMap;
+-  auto it = target->map.insert(
+-      path, std::make_pair(map, std::make_pair(credential, inode)));
+-  if (!it.second) delete map;
+-  *dirMap = it.first->second.first;
+-  return it.second;
++  LevelMap::Map::accessor acc;
++  bool inserted = target->map.insert(acc, path);
++  if (inserted) {
++    acc->second = std::make_pair(map, std::make_pair(credential, inode));
++  } else {
++    delete map;
++  }
++  *dirMap = acc->second.first;
++  return inserted;
+ }
+diff --git a/cfs/test/fsproc/CMakeLists.txt b/cfs/test/fsproc/CMakeLists.txt
+index 958f79c..02e8f5c 100644
+--- a/cfs/test/fsproc/CMakeLists.txt
++++ b/cfs/test/fsproc/CMakeLists.txt
+@@ -12,7 +12,7 @@ if(OFF)
+     ../../src/FsLib.cc fsFuncTest1.cc)
+   target_link_libraries(
+     ${FS_FUNC_TEST1_BIN}
+-    PRIVATE libspdk.so
++    PRIVATE ${SPDK_LINK_LIBS}
+             ${CONFIG4CPP_LIBRARIES}
+             -lstdc++fs
+             ${TBB_LIBRARIES}
+@@ -29,7 +29,7 @@ add_executable(
+                       ${FS_PERF_UTIL_SOURCES} ../../src/util.cc fsRW.cc)
+ target_link_libraries(
+   ${RW_UTIL_BIN_NAME}
+-  PRIVATE libspdk.so
++  PRIVATE ${SPDK_LINK_LIBS}
+           ${CONFIG4CPP_LIBRARIES}
+           ${ABSL_LIBS}
+           -lstdc++fs
+@@ -58,7 +58,7 @@ if(ON)
+                               ${FS_PERF_UTIL_SOURCES} ../../src/util.cc fsRW.cc)
+   target_link_libraries(
+     ${RW_UTIL_POSIX_BIN_NAME}
+-    PRIVATE libspdk.so
++    PRIVATE ${SPDK_LINK_LIBS}
+             ${CONFIG4CPP_LIBRARIES}
+             ${ABSL_LIBS}
+             -lstdc++fs
+@@ -76,7 +76,7 @@ if(NOT (CFS_JOURNAL_TYPE STREQUAL "NO_JOURNAL"))
+   add_executable(
+     ${OFFLINE_CHKPT_BIN_NAME} fsOfflineCheckpointer.cc ../../src/util.cc
+                               ../../src/FsProc_JournalBasic.cc)
+-  target_link_libraries(${OFFLINE_CHKPT_BIN_NAME} PRIVATE libspdk.so
++  target_link_libraries(${OFFLINE_CHKPT_BIN_NAME} PRIVATE ${SPDK_LINK_LIBS}
+                                                           ${FOLLY_LIBRARIES})
+   target_compile_definitions(${OFFLINE_CHKPT_BIN_NAME}
+                              PRIVATE SPDLOG_ACTIVE_LEVEL=${SPDLOG_LEVEL})
+@@ -85,14 +85,14 @@ endif()
+ set(DUMP_METADATA_BIN_NAME "fsProcDumpMetadata")
+ add_executable(${DUMP_METADATA_BIN_NAME} fsProcDumpMetadata.cc
+                                          ../../src/util.cc)
+-target_link_libraries(${DUMP_METADATA_BIN_NAME} PRIVATE libspdk.so
++target_link_libraries(${DUMP_METADATA_BIN_NAME} PRIVATE ${SPDK_LINK_LIBS}
+                                                         ${FOLLY_LIBRARIES})
+ target_compile_definitions(${DUMP_METADATA_BIN_NAME}
+                            PRIVATE SPDLOG_ACTIVE_LEVEL=${SPDLOG_LEVEL})
+ 
+ target_link_libraries(
+   ${RW_UTIL_BIN_NAME}
+-  PRIVATE libspdk.so
++  PRIVATE ${SPDK_LINK_LIBS}
+           ${CONFIG4CPP_LIBRARIES}
+           ${ABSL_LIBS}
+           -lstdc++fs
+@@ -118,7 +118,7 @@ if(0)
+   add_executable(testBlkDevSpdk ${FS_SPDK_SOURCES} ${FS_FUNC_SOURCES}
+                                 testBlkDevSpdk.cc)
+   target_link_libraries(
+-    testBlkDevSpdk PRIVATE libspdk.so ${CONFIG4CPP_LIBRARIES} -lstdc++fs
++    testBlkDevSpdk PRIVATE ${SPDK_LINK_LIBS} ${CONFIG4CPP_LIBRARIES} -lstdc++fs
+                            ${TBB_LIBRARIES} pthread rt)
+   target_compile_definitions(testBlkDevSpdk PRIVATE USE_SPDK)
+ endif()
+@@ -164,7 +164,7 @@ add_executable(
+   ${FS_FUNC_SOURCES} fsTest_KPLm.cc)
+ target_link_libraries(
+   fsTest_kplm
+-  PRIVATE libspdk.so
++  PRIVATE ${SPDK_LINK_LIBS}
+           ${CONFIG4CPP_LIBRARIES}
+           ${ABSL_LIBS}
+           -lstdc++fs
+@@ -208,7 +208,7 @@ add_executable(
+   ${FS_PERF_UTIL_SOURCES} fsTest_FsReq_pathCache.cc)
+ target_link_libraries(
+   fsTest_FsReq_pathCache
+-  libspdk.so
++  ${SPDK_LINK_LIBS}
+   ${CONFIG4CPP_LIBRARIES}
+   ${ABSL_LIBS}
+   -lstdc++fs
+@@ -248,7 +248,7 @@ if(OFF)
+     fsTest_FsLibMultiThreads
+     ${CONFIG4CPP_LIBRARIES}
+     ${ABSL_LIBS}
+-    libspdk.so
++    ${SPDK_LINK_LIBS}
+     -lstdc++fs
+     ${TBB_LIBRARIES}
+     gtest
+-- 
+2.43.0
+
